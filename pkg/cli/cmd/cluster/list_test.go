@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,12 +291,19 @@ func TestListCmd_ListError(t *testing.T) {
 		},
 	}
 
-	// List errors per distribution are silently skipped - command succeeds with no clusters found
+	// Docker failures emit one warning on stderr while stdout still reports no clusters found.
 	err := cluster.HandleListRunE(cmd, v1alpha1.ProviderDocker, deps)
 	require.NoError(t, err)
 
-	// Since all distributions fail, no clusters found
 	require.Contains(t, outBuf.String(), "No clusters found")
+	assert.Equal(
+		t,
+		1,
+		strings.Count(
+			errBuf.String(),
+			"Docker cannot be reached, so clusters in Docker are not listed.",
+		),
+	)
 }
 
 //nolint:paralleltest // uses t.Chdir
@@ -331,12 +339,19 @@ func TestListCmd_FactoryError(t *testing.T) {
 		},
 	}
 
-	// Factory errors per distribution are silently skipped - command succeeds with no clusters found
+	// Docker factory failures emit one warning on stderr while stdout still reports no clusters found.
 	err := cluster.HandleListRunE(cmd, v1alpha1.ProviderDocker, deps)
 	require.NoError(t, err)
 
-	// Since all distributions fail, no clusters found
 	require.Contains(t, outBuf.String(), "No clusters found")
+	assert.Equal(
+		t,
+		1,
+		strings.Count(
+			errBuf.String(),
+			"Docker cannot be reached, so clusters in Docker are not listed.",
+		),
+	)
 }
 
 //nolint:paralleltest // uses t.Chdir
@@ -786,5 +801,140 @@ func TestListCmd_UnmanagedDiscoveryReadsKUBECONFIG(t *testing.T) {
 func TestListProbesTheStatusThatItShows(t *testing.T) {
 	t.Parallel()
 
-	assert.True(t, cluster.ExportNewDiscoverer(cluster.ListDeps{}).ProbeRunState)
+	discoverer := cluster.ExportNewDiscoverer(cluster.ListDeps{})
+	assert.True(t, discoverer.ProbeRunState)
+	assert.True(t, discoverer.ReportDockerFailures)
+}
+
+type fakeCloudLister struct {
+	clusters []string
+}
+
+func (f fakeCloudLister) ListAllClusters(context.Context) ([]string, error) {
+	return f.clusters, nil
+}
+
+const dockerUnreachableWarning = "Docker cannot be reached, so clusters in Docker are not listed."
+
+type dockerWarningCase struct {
+	name           string
+	providerFilter v1alpha1.Provider
+	outputFormat   string
+	dockerFactory  func(v1alpha1.Distribution) clusterprovisioner.Factory
+	hetzner        clusterdiscovery.ClusterLister
+	expectWarning  bool
+	expectStdout   string
+}
+
+func failingDockerFactory(_ v1alpha1.Distribution) clusterprovisioner.Factory {
+	return fakeFactoryWithClusters{listErr: fmt.Errorf("test error: %w", errTestListClusters)}
+}
+
+func kwokOnlyEmptyDockerFactory(dist v1alpha1.Distribution) clusterprovisioner.Factory {
+	if dist == v1alpha1.DistributionKWOK {
+		return fakeFactoryWithClusters{clusters: []string{}}
+	}
+
+	return fakeFactoryWithClusters{listErr: fmt.Errorf("test error: %w", errTestListClusters)}
+}
+
+func emptyDockerFactory(_ v1alpha1.Distribution) clusterprovisioner.Factory {
+	return fakeFactoryWithClusters{clusters: []string{}}
+}
+
+func dockerUnreachableWarningCases() []dockerWarningCase {
+	return []dockerWarningCase{
+		{
+			name:           "docker_filter_warns_once_when_docker_fails",
+			providerFilter: v1alpha1.ProviderDocker,
+			dockerFactory:  failingDockerFactory,
+			expectWarning:  true,
+			expectStdout:   "No clusters found.",
+		},
+		{
+			name:          "all_providers_warns_once_when_docker_fails_and_nothing_found",
+			dockerFactory: kwokOnlyEmptyDockerFactory,
+			expectWarning: true,
+			expectStdout:  "No clusters found.",
+		},
+		{
+			name:          "all_providers_json_warns_on_stderr_and_keeps_stdout_json",
+			outputFormat:  "json",
+			dockerFactory: failingDockerFactory,
+			expectWarning: true,
+			expectStdout:  "[]\n",
+		},
+		{
+			name:           "docker_filter_json_warns_on_stderr_and_keeps_stdout_json",
+			providerFilter: v1alpha1.ProviderDocker,
+			outputFormat:   "json",
+			dockerFactory:  failingDockerFactory,
+			expectWarning:  true,
+			expectStdout:   "[]\n",
+		},
+		{
+			name:          "no_warning_when_docker_runs_with_no_clusters",
+			dockerFactory: emptyDockerFactory,
+			expectStdout:  "No clusters found.",
+		},
+		{
+			name:           "no_warning_with_docker_filter_when_docker_runs_with_no_clusters",
+			providerFilter: v1alpha1.ProviderDocker,
+			dockerFactory:  emptyDockerFactory,
+			expectStdout:   "No clusters found.",
+		},
+		{
+			name:          "no_warning_when_docker_fails_but_cloud_provider_returns_clusters",
+			dockerFactory: failingDockerFactory,
+			hetzner:       fakeCloudLister{clusters: []string{"cloud-prod"}},
+			expectStdout:  "cloud-prod",
+		},
+	}
+}
+
+//nolint:paralleltest // uses t.Setenv to clear cloud provider credentials
+func TestListCmd_DockerUnreachableWarning(t *testing.T) {
+	t.Setenv("HCLOUD_TOKEN", "")
+	t.Setenv("OMNI_ENDPOINT", "")
+	t.Setenv("OMNI_SERVICE_ACCOUNT_KEY", "")
+
+	for _, testCase := range dockerUnreachableWarningCases() {
+		t.Run(testCase.name, func(t *testing.T) {
+			cmd := &cobra.Command{Use: "list"}
+			cmd.Flags().String("output", "text", "Output format")
+
+			if testCase.outputFormat != "" {
+				require.NoError(t, cmd.Flags().Set("output", testCase.outputFormat))
+			}
+
+			var outBuf, errBuf bytes.Buffer
+
+			cmd.SetOut(&outBuf)
+			cmd.SetErr(&errBuf)
+			cmd.SetContext(t.Context())
+
+			deps := cluster.ListDeps{
+				DistributionFactoryCreator: testCase.dockerFactory,
+				HetznerLister:              testCase.hetzner,
+				KubeconfigPathFunc: func() string {
+					return filepath.Join(t.TempDir(), "no-kubeconfig")
+				},
+			}
+
+			err := cluster.HandleListRunE(cmd, testCase.providerFilter, deps)
+			require.NoError(t, err)
+
+			if testCase.outputFormat == "json" {
+				assert.Equal(t, testCase.expectStdout, outBuf.String())
+			} else {
+				assert.Contains(t, outBuf.String(), testCase.expectStdout)
+			}
+
+			if testCase.expectWarning {
+				assert.Equal(t, 1, strings.Count(errBuf.String(), dockerUnreachableWarning))
+			} else {
+				assert.Empty(t, errBuf.String())
+			}
+		})
+	}
 }

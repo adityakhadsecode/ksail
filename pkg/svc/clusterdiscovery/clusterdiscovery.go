@@ -132,8 +132,7 @@ type Discoverer struct {
 	// ReportDockerFailures makes listDocker return the per-distribution failures it otherwise swallows
 	// (joined, alongside whatever it did list), so Discover reports Docker as a failed provider. Callers
 	// that treat a complete listing as proof of absence (the web UI lifecycle refusing an unmanaged
-	// row) set it true: an unreachable Docker daemon must never read as "no Docker clusters". The
-	// `cluster list` CLI leaves it false and keeps its best-effort listing.
+	// row) or warn when Docker cannot be reached (`cluster list`) set it true.
 	ReportDockerFailures bool
 }
 

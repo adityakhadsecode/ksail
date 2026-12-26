@@ -132,6 +132,10 @@ type ListDeps struct {
 	// AWSLister optionally lists EKS cluster names, routed into the discoverer's AWS seam. If nil,
 	// discovery queries EKS through eksctl when AWS is configured. Primarily for testing.
 	AWSLister clusterdiscovery.ClusterLister
+
+	// HetznerLister optionally lists Hetzner cluster names, routed into the discoverer's Hetzner
+	// seam. If nil, discovery queries Hetzner when HCLOUD_TOKEN is configured. Primarily for testing.
+	HetznerLister clusterdiscovery.ClusterLister
 }
 
 // HandleListRunE handles the list command. It delegates cluster enumeration to the shared
@@ -149,15 +153,6 @@ func HandleListRunE(
 	// EKS clusters are listed from one region, and their TTLs are recorded per region.
 	awsRegion := discoverer.AWSRegion()
 
-	for _, failure := range failures {
-		_, _ = fmt.Fprintf(
-			cmd.ErrOrStderr(),
-			"Warning: failed to list %s clusters: %v\n",
-			failure.Provider,
-			failure.Err,
-		)
-	}
-
 	// When listing all providers (no --provider filter), also surface kubeconfig contexts ksail did
 	// not provision — flagged Unmanaged — so an unmanaged cluster visible in the web UI is visible on
 	// the CLI too (ksail#5654 surface parity). A provider filter narrows to that provider's managed
@@ -165,6 +160,8 @@ func HandleListRunE(
 	if providerFilter == "" {
 		clusters = append(clusters, discoverUnmanaged(deps, clusters)...)
 	}
+
+	reportDiscoveryFailures(cmd.ErrOrStderr(), providerFilter, failures, len(clusters))
 
 	allResults := make([]listResult, 0, len(clusters))
 
@@ -202,11 +199,44 @@ func HandleListRunE(
 	return nil
 }
 
+// reportDiscoveryFailures writes provider discovery warnings to stderr. Docker failures are
+// collapsed into one warning and shown only when Docker was requested explicitly or no clusters
+// were found at all, so cloud-only users do not see a Docker warning on every `cluster list`.
+func reportDiscoveryFailures(
+	errWriter io.Writer,
+	providerFilter v1alpha1.Provider,
+	failures []clusterdiscovery.ProviderError,
+	clusterCount int,
+) {
+	for _, failure := range failures {
+		if failure.Provider == v1alpha1.ProviderDocker {
+			if providerFilter == v1alpha1.ProviderDocker || clusterCount == 0 {
+				notify.Warningf(
+					errWriter,
+					"Docker cannot be reached, so clusters in Docker are not listed.",
+				)
+			}
+
+			continue
+		}
+
+		_, _ = fmt.Fprintf(
+			errWriter,
+			"Warning: failed to list %s clusters: %v\n",
+			failure.Provider,
+			failure.Err,
+		)
+	}
+}
+
 // newDiscoverer builds the shared clusterdiscovery.Discoverer for the list command, routing the
 // optional test seams (Docker factory + run-state probe) from deps. With no seams it queries real
 // providers and probes the real Docker daemon for run-state.
 func newDiscoverer(deps ListDeps) *clusterdiscovery.Discoverer {
-	discoverer := &clusterdiscovery.Discoverer{ProbeRunState: true}
+	discoverer := &clusterdiscovery.Discoverer{
+		ProbeRunState:        true,
+		ReportDockerFailures: true,
+	}
 	if deps.DistributionFactoryCreator != nil {
 		discoverer.DockerFactory = func(
 			distribution v1alpha1.Distribution,
@@ -221,6 +251,10 @@ func newDiscoverer(deps ListDeps) *clusterdiscovery.Discoverer {
 
 	if deps.AWSLister != nil {
 		discoverer.AWS = deps.AWSLister
+	}
+
+	if deps.HetznerLister != nil {
+		discoverer.Hetzner = deps.HetznerLister
 	}
 
 	return discoverer
